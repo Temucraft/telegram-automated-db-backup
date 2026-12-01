@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Temucraft nightly backup: every realm database, the day's MySQL binary logs and system journal, each in an
-encrypted 7z, uploaded to a Telegram chat by a bot. Local copies stay 30 days. Binary logs are purged and the journal
+"""Temucraft nightly backup: every database on the server (whether its realm runs or not), the day's MySQL binary logs
+and system journal, each in an encrypted 7z, uploaded to a Telegram chat by a bot. A database whose dump is the same
+as at the last good backup (SHA-256 of the SQL) is skipped. Local copies stay 30 days, except the newest copy of a
+database that hasn't changed since. Binary logs are purged and the journal
 trimmed only when every upload worked; any failure pings in Discord's logs channel.
 
 Settings: /root/AzerothCore/telegram-backup.env (TELEGRAM_API_ID, TELEGRAM_API_HASH, TELEGRAM_BOT_TOKEN,
@@ -26,8 +28,7 @@ pyrogram.utils.MIN_CHANNEL_ID = -1009999999999  # pyrogram 2.0.106 rejects the n
 
 ENV = "/root/AzerothCore/telegram-backup.env"
 BACKUPS = "/root/AzerothCore/Backups"
-DATABASES = ["acore_auth", "acore_characters", "acore_world", "acore_playerbots",
-             "acore_ptr_characters", "acore_ptr_world", "acore_ptr_playerbots", "acore_aowow"]
+SYSTEM_DATABASES = {"information_schema", "mysql", "performance_schema", "sys"}
 KEEP_DAYS = 30            # local copies
 TZ = ZoneInfo("Europe/Lisbon")   # names like the Minecraft backups: DD_MM_YYYY_HH-MM-SS_<name>
 JOURNAL_KEEP = "3d"       # journal kept on disk after a good run
@@ -59,10 +60,23 @@ def mysql(query):
 
 
 def archive(src_cmd, name, out, password, stamp):
-    """Streams a command's output into an encrypted, split 7z; returns the archive parts."""
+    """Streams a command's output into an encrypted, split 7z; returns (archive parts, SHA-256 of the plain output)."""
     target = os.path.join(out, f"{stamp}_{name}.7z")
-    sh(f"{src_cmd} | 7z a -si{name} -mx=5 -mhe=on -v{VOLUME} -p{json.dumps(password)} {json.dumps(target)} > /dev/null")
-    return sorted(glob.glob(target + ".*"))
+    digest = target + ".sha256"
+    sh(f"{src_cmd} | tee >(sha256sum | cut -d' ' -f1 > {json.dumps(digest)}) "
+       f"| 7z a -si{name} -mx=5 -mhe=on -v{VOLUME} -p{json.dumps(password)} {json.dumps(target)} > /dev/null")
+    for _ in range(50):                   # the tee'd sha256sum can finish a moment after 7z
+        if os.path.exists(digest) and os.path.getsize(digest) > 0:
+            break
+        time.sleep(0.1)
+    sha = open(digest).read().strip() if os.path.exists(digest) else ""
+    if os.path.exists(digest):
+        os.remove(digest)
+    return sorted(glob.glob(target + ".*")), sha
+
+
+def databases():
+    return [d for d in mysql("SHOW DATABASES").split() if d not in SYSTEM_DATABASES]
 
 
 def send(app, chat, path, kind, attempts=10):
@@ -95,7 +109,7 @@ def discord_ping(text):
         print(f"Discord ping failed: {e!r}")
 
 
-def upload(app, chat, files, total, now, errors, kind):
+def upload(app, chat, files, total, now, errors, kind, unchanged=()):
     with app:
         sent = 0
         for f in files:
@@ -104,6 +118,7 @@ def upload(app, chat, files, total, now, errors, kind):
             else:
                 errors.append(f"upload {os.path.basename(f)}")
         summary = (f"{kind.capitalize()} backup {now:%d/%m/%Y %H:%M}: {sent}/{len(files)} files, {total / 1048576:.0f} MB"
+                   + ("" if not unchanged else f"\nUnchanged, not sent again: {', '.join(unchanged)}")
                    + ("" if not errors else f"\nProblems: {'; '.join(errors)}"))
         try:
             app.send_message(chat, summary)
@@ -122,11 +137,22 @@ def main():
     os.makedirs(out, exist_ok=True)
     state = json.load(open(STATE)) if os.path.exists(STATE) else {}
     files, errors = [], []
+    known = state.setdefault("databases", {})   # db -> {"sha256", "dir"} of its last uploaded copy
+    changed, unchanged = {}, []
 
-    for db in DATABASES:
+    for db in databases():
         try:
-            files += archive(f"mysqldump --single-transaction --quick --routines --triggers --set-gtid-purged=OFF {db}",
-                             f"{db}.sql", out, pw, stamp)
+            # --skip-dump-date: the same data gives the same dump, so the checksum shows whether anything changed
+            parts, sha = archive(f"mysqldump --single-transaction --quick --routines --triggers --set-gtid-purged=OFF "
+                                 f"--skip-dump-date {db}", f"{db}.sql", out, pw, stamp)
+            last = known.get(db, {})
+            if sha and sha == last.get("sha256") and os.path.isdir(last.get("dir", "")):
+                for f in parts:
+                    os.remove(f)
+                unchanged.append(db)
+            else:
+                files += parts
+                changed[db] = sha
         except RuntimeError as e:
             errors.append(f"dump {db}: {e}")
 
@@ -160,7 +186,7 @@ def main():
                      bot_token=env["TELEGRAM_BOT_TOKEN"], workdir=os.path.dirname(os.path.abspath(__file__)),
                      no_updates=True)
         try:
-            sent = upload(app, int(env["TELEGRAM_CHAT_ID"]), files, total, now, errors, kind)
+            sent = upload(app, int(env["TELEGRAM_CHAT_ID"]), files, total, now, errors, kind, unchanged)
         except Exception as e:  # login or chat problems: a failure like any other, nothing gets purged
             errors.append(f"telegram: {e!r}"[:300])
 
@@ -174,10 +200,15 @@ def main():
         mysql(f"PURGE BINARY LOGS TO '{last_binlog}'")
     sh(f"journalctl --vacuum-time={JOURNAL_KEEP} > /dev/null 2>&1 || true")
     state["journal_until"] = until
+    for db, sha in changed.items():
+        known[db] = {"sha256": sha, "dir": out}
     json.dump(state, open(STATE, "w"))
     cutoff = now.replace(tzinfo=None) - timedelta(days=KEEP_DAYS)
+    keep = {v.get("dir") for v in known.values()}   # the newest copy of an unchanged database stays
     for d in glob.glob(os.path.join(BACKUPS, "*")):
         name = os.path.basename(d)
+        if d in keep:
+            continue
         for fmt, n in (("%d_%m_%Y", 10), ("%Y-%m-%d", 10)):   # DD_MM_YYYY_... now, YYYY-MM-DD before
             try:
                 if datetime.strptime(name[:n], fmt) < cutoff:
@@ -185,7 +216,7 @@ def main():
                 break
             except ValueError:
                 continue
-    print(f"backup ok: {sent} files, {total / 1048576:.0f} MB in {out}")
+    print(f"backup ok: {sent} files, {total / 1048576:.0f} MB in {out}; unchanged: {', '.join(unchanged) or 'none'}")
 
 
 if __name__ == "__main__":

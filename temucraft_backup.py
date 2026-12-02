@@ -166,7 +166,7 @@ def main():
         binlogs = [os.path.join(base, n) for n in names[:-1]]
         if binlogs:
             files += archive(f"tar -cf - -C {base} {' '.join(os.path.basename(b) for b in binlogs)}",
-                             "binlogs.tar", out, pw, stamp)
+                             "binlogs.tar", out, pw, stamp)[0]
     except RuntimeError as e:
         errors.append(f"binary logs: {e}")
 
@@ -175,7 +175,7 @@ def main():
     until = now.astimezone().strftime("%Y-%m-%d %H:%M:%S")
     try:
         files += archive(f"journalctl --no-pager -o short-iso {'--since ' + json.dumps(since) if since else ''} "
-                         f"--until {json.dumps(until)}", "journal.log", out, pw, stamp)
+                         f"--until {json.dumps(until)}", "journal.log", out, pw, stamp)[0]
     except RuntimeError as e:
         errors.append(f"journal: {e}")
 
@@ -220,4 +220,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as e:   # a crash pings too, not only the failures main() collects
+        discord_ping(f"Backup to Telegram crashed, the run did not finish: {e!r}"[:1500])
+        raise

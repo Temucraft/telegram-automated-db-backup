@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Temucraft nightly backup: every database on the server (whether its realm runs or not), the day's MySQL binary logs
-and system journal, each in an encrypted 7z, uploaded to a Telegram chat by a bot. A database whose dump is the same
-as at the last good backup (SHA-256 of the SQL) is skipped. Local copies stay 30 days, except the newest copy of a
-database that hasn't changed since. Binary logs are purged and the journal
+and system journal, and the other servers' data (Minecraft, Zomboid, Avorion, NFS World, Planka), each in an encrypted
+7z, uploaded to a Telegram chat by a bot. Anything the same as at the last good backup (SHA-256 of the plain data) is
+skipped. Local copies stay 30 days, except the newest copy of something that hasn't changed since. Binary logs are purged and the journal
 trimmed only when every upload worked; any failure pings in Discord's logs channel.
 
 Settings: /root/AzerothCore/telegram-backup.env (TELEGRAM_API_ID, TELEGRAM_API_HASH, TELEGRAM_BOT_TOKEN,
@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+import zipfile
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -34,6 +35,7 @@ TZ = ZoneInfo("Europe/Lisbon")   # names like the Minecraft backups: DD_MM_YYYY_
 JOURNAL_KEEP = "3d"       # journal kept on disk after a good run
 VOLUME = "1400m"          # Telegram takes files up to 2 GB
 STATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")  # last good journal export
+MC_ZIPS = "/root/minecraft-server/backups"   # made by backupMC.py at 05:00 (it stops the server for them)
 DISCORD_ENV = "/root/Manage/Discord-Bot/.env"
 DISCORD_LOGS = "1570664060092153856"
 DISCORD_USER = "151411715769106432"
@@ -77,6 +79,53 @@ def archive(src_cmd, name, out, password, stamp):
 
 def databases():
     return [d for d in mysql("SHOW DATABASES").split() if d not in SYSTEM_DATABASES]
+
+
+def tar(base, paths, excludes=()):
+    """tar command with a stable order; a file changing while it's read (a running server) is not an error (exit 1)."""
+    ex = " ".join(f"--exclude={json.dumps(e)}" for e in excludes)
+    return (f"{{ tar -cf - --sort=name --warning=no-file-changed {ex} -C {json.dumps(base)} "
+            f"{' '.join(json.dumps(x) for x in paths)} || [ $? -eq 1 ]; }}")
+
+
+def container_up(name):
+    return sh(f"docker inspect -f '{{{{.State.Running}}}}' {name}").strip() == "true"
+
+
+def newest_mc_zip():
+    """The newest finished Minecraft zip (backupMC.py may still be writing it: a zip is readable only when complete)."""
+    for _ in range(30):
+        zips = sorted(glob.glob(f"{MC_ZIPS}/*_world.zip"), key=os.path.getmtime)
+        if not zips:
+            raise RuntimeError(f"no zip in {MC_ZIPS}")
+        if zipfile.is_zipfile(zips[-1]):
+            return zips[-1]
+        time.sleep(10)
+    raise RuntimeError(f"{zips[-1]} is not a complete zip")
+
+
+def nfs_sources():
+    """NFS World without its source clones, tools and logs; a running MySQL is dumped, a stopped one copied."""
+    skip = ["nfs-world/repos", "nfs-world/tools", "nfs-world/logs", "nfs-world/backups"]
+    if not container_up("sbrw-mysql"):
+        return [("nfs_world", "nfs_world.tar", lambda: tar("/root", ["nfs-world"], skip))]
+    dump = ("docker exec sbrw-mysql sh -c 'mysqldump -uroot -p\"$MYSQL_ROOT_PASSWORD\" --all-databases "
+            "--single-transaction --routines --skip-dump-date'")
+    return [("nfs_world", "nfs_world.tar", lambda: tar("/root", ["nfs-world"], skip + ["nfs-world/data/mysql"])),
+            ("nfs_world_db", "nfs_world_db.sql", lambda: dump)]
+
+
+def game_sources():
+    """(name, file name in the archive, function giving the command that writes it) of everything that isn't WoW."""
+    return [
+        ("minecraft", "minecraft_world.zip", lambda: f"cat {json.dumps(newest_mc_zip())}"),
+        ("zomboid", "zomboid.tar", lambda: tar("/root", ["Zomboid"], ["Zomboid/backups"])),
+        ("avorion", "avorion.tar", lambda: tar("/root/Avorion", ["galaxies"])),
+        # pg_dump puts a random token in its \\restrict lines: without them the same data gives the same dump
+        ("planka_db", "planka_db.sql", lambda: "docker exec planka-postgres-1 pg_dump -U postgres planka "
+                                               "| grep -av -E '^.(un)?restrict '"),
+        ("planka_files", "planka_files.tar", lambda: tar("/", ["opt/planka", "var/lib/docker/volumes/planka_data/_data"])),
+    ]
 
 
 def send(app, chat, path, kind, attempts=10):
@@ -140,21 +189,35 @@ def main():
     known = state.setdefault("databases", {})   # db -> {"sha256", "dir"} of its last uploaded copy
     changed, unchanged = {}, []
 
+    def add(name, file, command):   # archives a source, and drops the archive again when nothing changed
+        parts, sha = archive(command, file, out, pw, stamp)
+        last = known.get(name, {})
+        if sha and sha == last.get("sha256") and os.path.isdir(last.get("dir", "")):
+            for f in parts:
+                os.remove(f)
+            unchanged.append(name)
+        else:
+            files.extend(parts)
+            changed[name] = sha
+
     for db in databases():
         try:
             # --skip-dump-date: the same data gives the same dump, so the checksum shows whether anything changed
-            parts, sha = archive(f"mysqldump --single-transaction --quick --routines --triggers --set-gtid-purged=OFF "
-                                 f"--skip-dump-date {db}", f"{db}.sql", out, pw, stamp)
-            last = known.get(db, {})
-            if sha and sha == last.get("sha256") and os.path.isdir(last.get("dir", "")):
-                for f in parts:
-                    os.remove(f)
-                unchanged.append(db)
-            else:
-                files += parts
-                changed[db] = sha
+            add(db, f"{db}.sql", f"mysqldump --single-transaction --quick --routines --triggers --set-gtid-purged=OFF "
+                                 f"--skip-dump-date {db}")
         except RuntimeError as e:
             errors.append(f"dump {db}: {e}")
+
+    try:
+        sources = game_sources() + nfs_sources()
+    except RuntimeError as e:
+        sources = game_sources()
+        errors.append(f"nfs_world: {e}")
+    for name, file, command in sources:
+        try:
+            add(name, file, command())
+        except RuntimeError as e:
+            errors.append(f"{name}: {e}")
 
     # binary logs: close the current one, archive every closed one, purge them later if everything uploaded
     binlogs, last_binlog = [], None
@@ -204,6 +267,12 @@ def main():
         known[db] = {"sha256": sha, "dir": out}
     json.dump(state, open(STATE, "w"))
     cutoff = now.replace(tzinfo=None) - timedelta(days=KEEP_DAYS)
+    for z in sorted(glob.glob(f"{MC_ZIPS}/*_world.zip"), key=os.path.getmtime)[:-1]:   # never the newest one
+        try:
+            if datetime.strptime(os.path.basename(z)[:10], "%d_%m_%Y") < cutoff:
+                os.remove(z)
+        except ValueError:
+            continue
     keep = {v.get("dir") for v in known.values()}   # the newest copy of an unchanged database stays
     for d in glob.glob(os.path.join(BACKUPS, "*")):
         name = os.path.basename(d)

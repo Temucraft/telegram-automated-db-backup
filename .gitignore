@@ -1,0 +1,8 @@
+venv/
+*.session
+*.session-journal
+state.json
+*.7z*
+__pycache__/
+*.env
+backups/

@@ -1,3 +1,8 @@
+> **Temucraft:** we run `temucraft_backup.py` (nightly at 05:00 by `acore-backup.timer`, or by hand). It backs up every
+> realm database, the MySQL binary logs, the system journal and the other servers (Minecraft, Planka) to our Telegram group with a bot, keeps local copies
+> 30 days in `<BACKUP_DIR>/DD_MM_YYYY_HH-MM-SS_<automatic|manual>/`, and purges the binary logs and old
+> journal and Minecraft zips older than 30 days only after every upload worked. Unchanged data isn't sent again. Settings: `telegram-backup.env` (see `telegram-backup.env.example`).
+
 # Telegram automated db backup
 
 ![Telegram automated db backup](icon.png)

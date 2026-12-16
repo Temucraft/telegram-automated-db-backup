@@ -1,7 +1,18 @@
 > [!WARNING]
 > The Temucraft part of this fork (`temucraft_backup.py`) was made using AI ([Claude](https://www.anthropic.com/claude), from [Anthropic](https://www.anthropic.com/)).
-> It was made to be used on [Linux](https://www.kernel.org/doc/html/latest/). It may work, changed or not, on other platforms, but that is untested.
-> Tested and run on: [Ubuntu 24.04.5 LTS](https://documentation.ubuntu.com/server/), [Python 3.12.3](https://docs.python.org/3.12/), [Pyrogram 2.0.106](https://docs.pyrogram.org/), [7-Zip 23.01](https://7-zip.org/), [MySQL 8.0.46](https://dev.mysql.com/doc/refman/8.0/en/), [systemd 255](https://www.freedesktop.org/software/systemd/man/255/), [Docker 29.1.3](https://docs.docker.com/).
+>
+> It was made to be used on [Linux](https://www.kernel.org/doc/html/latest/).
+>
+> It may work, changed or not, on other platforms, but that is untested.
+>
+> Tested and run on:
+> - [Ubuntu 24.04.5 LTS](https://documentation.ubuntu.com/server/)
+> - [Python 3.12.3](https://docs.python.org/3.12/)
+> - [Pyrogram 2.0.106](https://docs.pyrogram.org/)
+> - [7-Zip 23.01](https://7-zip.org/)
+> - [MySQL 8.0.46](https://dev.mysql.com/doc/refman/8.0/en/)
+> - [systemd 255](https://www.freedesktop.org/software/systemd/man/255/)
+> - [Docker 29.1.3](https://docs.docker.com/)
 
 > **Temucraft:** we run `temucraft_backup.py` (nightly at 05:00 by `acore-backup.timer`, or by hand). It backs up every
 > realm database, the MySQL binary logs, the system journal and the other servers (Minecraft, Planka) to our Telegram group with a bot, keeps local copies
